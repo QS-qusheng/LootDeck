@@ -8,11 +8,19 @@ import type { SkillColumn } from "./skill-catalog";
 
 export type WorkflowZone = "general" | "exclusive";
 
+/** 分支条目：字符串简写＝分支 Skill 名；对象形态是带标题的结构支线，
+    kind="optional" 表示可选支线（分出后不汇回主干）。 */
+export type WorkflowBranch =
+  | string
+  | { kind: "optional"; title: string; skill?: string };
+
 /** 一个步骤：默认是 Skill 名（字符串简写）；对象形态可补充源节点与阶段。
     kind 缺省为 skill；gate/seat 可不引用 Skill，分别表示关口与复审席。
-    branches 是该节点向右一对多分叉的分支 Skill 名列表（分支节点与普通
-    节点同款呈现：徽章＋名＋一句简介）。现行工作流暂无真实分支数据，
-    结构先留好，后续加分支只填数据、不改页面。 */
+    branches 是该节点向右一对多分叉的分支列表（分支节点与普通节点同款
+    呈现：徽章＋名＋一句简介）。
+    席位（seat）不进主干：forkFrom＝从哪个主干节点（node 编号）侧边分叉，
+    mergeBefore＝汇回落在哪个主干节点之前；图结构渲染按这两个锚点画
+    分叉线与汇回线。 */
 export type WorkflowStep =
   | string
   | ({
@@ -22,7 +30,11 @@ export type WorkflowStep =
       stage?: number;
       /** 关口副注或源阶段等需要保留的说明。 */
       note?: string;
-      branches?: readonly string[];
+      branches?: readonly WorkflowBranch[];
+      /** 席位锚点：分叉自主干节点编号（仅 seat 步使用）。 */
+      forkFrom?: string;
+      /** 席位锚点：汇回落在该主干节点编号之前（仅 seat 步使用）。 */
+      mergeBefore?: string;
     } & (
       | { skill: string; kind?: "skill" }
       | { skill?: string; kind: "gate" | "seat" }
@@ -32,9 +44,32 @@ export type WorkflowStep =
 export const stepSkillName = (step: WorkflowStep): string =>
   typeof step === "string" ? step : (step.skill ?? "");
 
-/** 步骤的分支 Skill 名列表（无分支时为空）。 */
+/** 步骤的分支 Skill 名列表（无分支时为空；结构支线取其 skill 名）。 */
 export const stepBranches = (step: WorkflowStep): readonly string[] =>
-  typeof step === "string" ? [] : (step.branches ?? []);
+  typeof step === "string"
+    ? []
+    : (step.branches ?? []).map((b) =>
+        typeof b === "string" ? b : (b.skill ?? b.title),
+      );
+
+/** 步骤的分支条目（归一化）：name＝分支 Skill 名，title＝结构支线标题，
+    optional＝可选支线（分出不汇回）。 */
+export type WorkflowBranchEntry = {
+  name: string;
+  title?: string;
+  optional: boolean;
+};
+
+export const stepBranchEntries = (
+  step: WorkflowStep,
+): readonly WorkflowBranchEntry[] =>
+  typeof step === "string"
+    ? []
+    : (step.branches ?? []).map((b) =>
+        typeof b === "string"
+          ? { name: b, optional: false }
+          : { name: b.skill ?? "", title: b.title, optional: b.kind === "optional" },
+      );
 
 /** 一条工作流涉及的全部 Skill 名：主步骤在前、各自的分支紧随其后。 */
 export const workflowSkillNames = (wf: Workflow): string[] => {
@@ -276,7 +311,7 @@ export const WORKFLOWS: readonly Workflow[] = [
       { node: "1", title: "交互逻辑审查", stage: 1, skill: "design-review" },
       { node: "2", title: "困惑点盘点", stage: 1, skill: "cognitive-walkthrough" },
       { node: "3", title: "现有功能盘点", stage: 1, skill: "observe" },
-      { node: "R1", title: "Gemini 异模型复审（审核阶段）", stage: 1, kind: "seat" },
+      { node: "R1", title: "Gemini 异模型复审（审核阶段）", stage: 1, kind: "seat", forkFrom: "1", mergeBefore: "4" },
       // ② 功能精简
       { node: "4", title: "功能取舍（只藏不阉）", stage: 2, skill: "distill" },
       { node: "5", title: "入口收敛", stage: 2, kind: "gate", note: "人工定案" },
@@ -300,10 +335,10 @@ export const WORKFLOWS: readonly Workflow[] = [
       { node: "16", title: "本产品文案定稿", stage: 6, skill: "ux-writing" },
       // ⑦ 前端实现
       { node: "17a", title: "编码实现", stage: 7, skill: "design-code" },
-      { node: "18", title: "真实浏览器自测", stage: 7, skill: "blackbox-tester" },
+      { node: "18", title: "真实浏览器自测", stage: 7, skill: "blackbox-tester", branches: [{ kind: "optional", title: "无障碍深审", skill: "cognitive-walkthrough" }] },
       // ⑧ 审查验收；stage 按执行顺序分组，保留 19 → R2 → 17b → 20。
       { node: "19", title: "对照审核清单复审", stage: 8, skill: "gate" },
-      { node: "R2", title: "Gemini 异模型复审（验收阶段）", stage: 8, kind: "seat" },
+      { node: "R2", title: "Gemini 异模型复审（验收阶段）", stage: 8, kind: "seat", forkFrom: "19", mergeBefore: "17b" },
       // 17b 源属⑦，但明确在 19 后、20 前执行，故展示归⑧并保留源归属副注。
       { node: "17b", title: "发布收口", stage: 8, skill: "ship", note: "源属⑦ 前端实现；在节点 19 后、20 前执行" },
       { node: "20", title: "真机验收", stage: 8, kind: "gate", note: "规矩关" },

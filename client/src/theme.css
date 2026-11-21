@@ -990,6 +990,73 @@ section[aria-label="资源调度图"] .react-flow__node.dragging {
 .skill-tab-btn-on .skill-tab-count {
   color: var(--gold-text);
 }
+/* ── 筛选台（图鉴框架定版）：图鉴顶部一张卡、固定 3 行——分区＋搜索＋
+   添加 / 分类 chips / 工作流选择条；下方常驻画板只画选中一条的树 ── */
+.atlas-deck {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1.5px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: 1px 2px 3px rgba(150, 112, 52, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.atlas-deck-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.atlas-deck .skill-search {
+  flex: 0 1 260px;
+}
+.atlas-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 5px 14px;
+  border: 1.5px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 600;
+}
+.atlas-chip-on {
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--surface);
+}
+.atlas-wf-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 5px 12px;
+  border: 1.5px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 600;
+}
+.atlas-wf-chip-on {
+  border-color: #cf3a26;
+  color: var(--text);
+  background: rgba(207, 58, 38, 0.06);
+  box-shadow: 0 0 0 1px #cf3a26;
+}
+.atlas-wf-meta {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.atlas-wf-chip-on .atlas-wf-meta {
+  color: #cf3a26;
+}
 .wf-block {
   margin-top: 20px;
   padding-top: 16px;
@@ -1087,6 +1154,31 @@ section[aria-label="资源调度图"] .react-flow__node.dragging {
   background-image: radial-gradient(circle, rgba(90, 105, 130, 0.3) 1.1px, transparent 1.3px);
   background-size: 18px 18px;
   padding: 20px 18px;
+}
+/* ── 图鉴画板常驻外壳：外壳永远挂载，头高与体高都设下限——切分类、
+   切工作流、进出搜索只换盒内内容，画板不消失、头位置不动、页面不跳。
+   树比下限高时自然撑高（只有画板下方内容顺移）。 ── */
+.atlas-canvas .wf-canvas-head {
+  min-height: 84px;
+  box-sizing: border-box;
+}
+.atlas-canvas-body {
+  min-height: 336px;
+}
+.atlas-canvas-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 296px;
+  text-align: center;
+}
+.atlas-canvas-empty-note {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 14px;
+  font-weight: 600;
 }
 .wf-chain {
   display: flex;
@@ -1458,6 +1550,140 @@ button.wf-node:hover {
 }
 .wf-seat-note {
   flex-basis: 100%;
+}
+/* ── 图结构工作流（v2 形态）：主干竖排＋左侧阶段带＋侧枝分叉汇回。
+   行距固定、卡高随内容；画布内宽不够时沿用画布横向滚动，不压扁间距。
+   列位：阶段带 92 ｜ 主干卡 236 ｜ 侧边卡在主干左侧起 340 处。 ── */
+.wf-graph {
+  --wf-node-w: 236px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 36px;
+  min-width: 768px;
+}
+.wf-graph-band {
+  position: absolute;
+  left: 0;
+  z-index: 0;
+  width: 92px;
+  border-radius: 10px;
+  display: flex;
+  justify-content: center;
+  padding-top: 14px;
+}
+.wf-graph-band-label {
+  writing-mode: vertical-rl;
+  color: #5c5546;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.wf-graph-lines {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+.wf-graph-row {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: 92px 236px minmax(0, 1fr);
+  align-items: start;
+}
+.wf-graph-bandcell {
+  width: 92px;
+}
+.wf-graph-trunkcell {
+  width: 236px;
+}
+.wf-graph .wf-node {
+  width: 236px;
+  height: auto;
+  min-height: 104px;
+}
+/* 主干上的连接由 SVG 实线＋箭头承担，卡缘小圆点在图结构里关掉 */
+.wf-graph .wf-node::before,
+.wf-graph .wf-node::after {
+  display: none;
+}
+.wf-graph-sidecell {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-left: 104px;
+  min-width: 0;
+}
+.wf-graph-sidewrap {
+  min-width: 0;
+  max-width: 360px;
+}
+/* 席位卡：浅金虚线边、白底，正常卡片尺寸挂在主干右侧 */
+.wf-graph-seat {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 84px;
+  padding: 12px 14px;
+  border: 1.5px dashed var(--caught-border);
+  border-radius: 12px;
+  background: #fff;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.wf-graph-seat-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wf-graph-seat-head strong {
+  color: var(--text);
+  font-size: 13px;
+  line-height: 18px;
+}
+.wf-graph-seat .wf-seat-skill {
+  color: #68707f;
+  font-size: 12px;
+}
+.wf-graph-seat .wf-seat-note {
+  flex-basis: auto;
+}
+/* 可选支线卡：灰虚线边＋浅灰底，不汇回主干 */
+.wf-graph-opt {
+  padding: 12px 14px;
+  border: 1.5px dashed #a7b0bf;
+  border-radius: 12px;
+  background: #f2f4f8;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.wf-graph-opt-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wf-graph-opt-head strong {
+  color: var(--text);
+  font-size: 13px;
+  line-height: 18px;
+}
+.wf-graph-opt-skill {
+  display: block;
+  margin-top: 6px;
+  color: #68707f;
+  font-size: 12px;
+  line-height: 16px;
+}
+.wf-graph-opt-desc {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 17px;
 }
 button.skill-tile {
   cursor: pointer;

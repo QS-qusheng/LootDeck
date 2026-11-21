@@ -1,5 +1,6 @@
 import {
 useEffect,
+useLayoutEffect,
 useRef,
 useState,
 type CSSProperties, type ReactNode
@@ -17,10 +18,9 @@ import { SafeAreaTopScrim, fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
-import { BattlePassTrack } from "./components/ui/battle-pass-track";
 import { PumpDiagram, PUMP_ORDER } from "./components/pump-diagram";
 import { MERGED_SKILLS, SKILL_CATALOG, type Skill, type SkillColumn } from "./skill-catalog";
-import { EXCLUSIVE_GROUPS, GENERAL_TABS, MERGED_SKILL_INFO, WORKFLOWS, stepBranches, stepSkillName, workflowSkillNames, type Workflow } from "./workflow-catalog";
+import { EXCLUSIVE_GROUPS, GENERAL_TABS, MERGED_SKILL_INFO, WORKFLOWS, stepBranchEntries, stepBranches, stepSkillName, workflowSkillNames, type Workflow, type WorkflowBranchEntry, type WorkflowStep } from "./workflow-catalog";
 import { DECK_ICON_PATHS, type DeckIconName } from "./assets/deck-icon-paths";
 import logoAlibabacloud from "./assets/logos/alibabacloud.svg";
 import logoAws from "./assets/logos/aws.png";
@@ -234,8 +234,6 @@ const BRAND: Record<string, { bg: string; mark: string }> = {
   "Google Cloud": { bg: "#4285f4", mark: "GC" },
   "Microsoft Azure": { bg: "#0078d4", mark: "Az" },
   AWS: { bg: "#ff9900", mark: "AW" },
-  示例云电脑: { bg: "#009fe3", mark: "例" },
-  示例海外服务器: { bg: "#4285f4", mark: "例" },
 };
 const FALLBACK_BG = ["#0d5c4d", "#b45309", "#0369a1", "#be185d", "#4d7c0f"];
 
@@ -394,7 +392,6 @@ const LOGOS: Record<string, LogoSpec> = {
   Mistral: { src: logoMistral, fit: "contain" },
   "NVIDIA Build": { src: logoNvidia, fit: "contain" },
   "Google Cloud": { src: logoGooglecloud, fit: "contain" },
-  示例海外服务器: { src: logoGooglecloud, fit: "contain" },
   "Microsoft Azure": { src: logoAzure, fit: "contain" },
   AWS: { src: logoAws, fit: "contain" },
 };
@@ -1525,10 +1522,374 @@ function WfNodeCard({
   );
 }
 
+/* ── 图结构工作流（v2 形态，全图鉴统一）：每条工作流都画成一棵树——
+   非席位节点自上而下竖排成主干，一根连续实线贯穿全程、间隙带向下箭头；
+   有阶段数据的，阶段退为左侧段名带（按阶段跨其节点行范围）；没有阶段
+   数据的就是一条直主干、不画段名带。席位不进主干，按数据里的
+   forkFrom/mergeBefore 锚点从主干侧边分叉、审完汇回（汇入点实心
+   接点）；普通分支实线分出、不汇回；可选支线虚线分出、不汇回。几何
+   不写死：行位由真实 DOM 测量（ResizeObserver 跟随重排），SVG 连线
+   坐标全部由测得的行位算出，数据变了图跟着变。节点卡高以内容为准
+   （注记长的卡自然加高）。 ── */
+type WfStepItem = {
+  name: string;
+  branches: readonly string[];
+  branchEntries: readonly WorkflowBranchEntry[];
+  stepNo: number;
+  index: number;
+  detail?: Exclude<WorkflowStep, string>;
+};
+
+type GBox = { top: number; left: number; width: number; height: number };
+type GraphGeom = {
+  w: number;
+  h: number;
+  nodes: Record<string, GBox>;
+  rows: Record<string, GBox>;
+  sides: Record<string, GBox>;
+};
+
+const WF_GRAPH_BAND_BG: readonly string[] = [
+  "#f9e7c9", "#e6efdb", "#dfeaf6", "#f6e0ec",
+  "#e3e7f7", "#fdeeda", "#dcf0e9", "#f9e3de",
+];
+const WF_LINE = "#93a7bd";
+const WF_LINE_DEEP = "#647d96";
+const WF_LINE_OPT = "#a3adbb";
+
+function WorkflowGraph({
+  wf,
+  steps,
+  renderNode,
+  renderSeatCard,
+  renderOptionalCard,
+}: {
+  wf: Workflow;
+  steps: readonly WfStepItem[];
+  renderNode: (
+    name: string,
+    stepNo: number | undefined,
+    branch: boolean,
+    detail?: WfStepItem["detail"],
+  ) => ReactNode;
+  renderSeatCard: (detail: NonNullable<WfStepItem["detail"]>) => ReactNode;
+  renderOptionalCard: (entry: WorkflowBranchEntry) => ReactNode;
+}) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [geom, setGeom] = useState<GraphGeom | null>(null);
+
+  const trunkSteps = steps.filter((s) => s.detail?.kind !== "seat");
+  const seatSteps = steps.filter((s) => s.detail?.kind === "seat");
+  const nodeIdOf = (s: WfStepItem): string => s.detail?.node ?? `step-${s.index}`;
+  const trunkIds = trunkSteps.map(nodeIdOf);
+
+  // 侧边卡挂靠行：席位挂在「分叉与汇回之间的第一个中间行」（中间行不足
+  // 两个时挂分叉节点本行，如 R2 挂 19 行）；可选支线挂锚点节点本行；
+  // 普通分支（非可选）同行挂靠。锚点缺失的席位挂到前一个主干行。
+  type SideItem =
+    | { type: "seat"; key: string; detail: NonNullable<WfStepItem["detail"]> }
+    | { type: "optional"; key: string; entry: WorkflowBranchEntry; anchor: string }
+    | { type: "branch"; key: string; entry: WorkflowBranchEntry; anchor: string };
+  const sideByRow = new Map<string, SideItem[]>();
+  const attach = (rowId: string, item: SideItem) => {
+    const list = sideByRow.get(rowId);
+    if (list) list.push(item);
+    else sideByRow.set(rowId, [item]);
+  };
+  for (const seat of seatSteps) {
+    const detail = seat.detail;
+    if (!detail) continue;
+    const key = detail.node ?? `seat-${seat.index}`;
+    const fork = detail.forkFrom;
+    const merge = detail.mergeBefore;
+    const forkIdx = fork ? trunkIds.indexOf(fork) : -1;
+    const mergeIdx = merge ? trunkIds.indexOf(merge) : -1;
+    let rowId: string | undefined;
+    if (forkIdx >= 0 && mergeIdx > forkIdx + 1) {
+      rowId = trunkIds[forkIdx + 1];
+    } else if (forkIdx >= 0) {
+      rowId = trunkIds[forkIdx];
+    } else if (forkIdx < 0 && seat.index > 0) {
+      const prev = steps[seat.index - 1];
+      rowId = prev ? nodeIdOf(prev) : undefined;
+    }
+    if (rowId) attach(rowId, { type: "seat", key, detail });
+  }
+  for (const s of trunkSteps) {
+    const rowId = nodeIdOf(s);
+    for (const entry of s.branchEntries) {
+      if (entry.optional) {
+        attach(rowId, { type: "optional", key: `opt-${rowId}`, entry, anchor: rowId });
+      } else {
+        attach(rowId, { type: "branch", key: `br-${rowId}-${entry.name}`, entry, anchor: rowId });
+      }
+    }
+  }
+
+  // 阶段带：按主干行的 stage 连续分组（段名取自 wf.stages）。
+  const bandGroups: Array<{ stage: number | undefined; rowIds: string[] }> = [];
+  for (const s of trunkSteps) {
+    const st = s.detail?.stage;
+    const prev = bandGroups[bandGroups.length - 1];
+    if (prev && prev.stage === st) prev.rowIds.push(nodeIdOf(s));
+    else bandGroups.push({ stage: st, rowIds: [nodeIdOf(s)] });
+  }
+
+  const measureKey = steps
+    .map((s) => `${s.detail?.node ?? s.name}:${s.detail?.kind ?? ""}`)
+    .join("|");
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    let raf = 0;
+    const measure = () => {
+      const rb = root.getBoundingClientRect();
+      if (rb.width === 0) return;
+      const box = (el: Element): GBox => {
+        const r = el.getBoundingClientRect();
+        return { top: r.top - rb.top, left: r.left - rb.left, width: r.width, height: r.height };
+      };
+      const collect = (attr: string): Record<string, GBox> => {
+        const out: Record<string, GBox> = {};
+        root.querySelectorAll(`[${attr}]`).forEach((el) => {
+          const k = el.getAttribute(attr);
+          if (k) out[k] = box(el);
+        });
+        return out;
+      };
+      const next: GraphGeom = {
+        w: rb.width,
+        h: rb.height,
+        nodes: collect("data-gnode"),
+        rows: collect("data-grow"),
+        sides: collect("data-gside"),
+      };
+      setGeom((prev) =>
+        prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next,
+      );
+    };
+    measure();
+    raf = requestAnimationFrame(measure);
+    const ro = new ResizeObserver(measure);
+    ro.observe(root);
+    document.fonts?.ready.then(measure).catch(() => undefined);
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, [measureKey]);
+
+  // ── 连线（全部由测得行位算出）──
+  const lines: ReactNode[] = [];
+  if (geom) {
+    const firstBox = trunkIds.length ? geom.nodes[trunkIds[0] ?? ""] : undefined;
+    const lastBox = trunkIds.length ? geom.nodes[trunkIds[trunkIds.length - 1] ?? ""] : undefined;
+    if (firstBox && lastBox) {
+      const cx = firstBox.left + firstBox.width / 2;
+      const cyOf = (b: GBox) => b.top + b.height / 2;
+      lines.push(
+        <line
+          key="trunk"
+          x1={cx}
+          y1={cyOf(firstBox)}
+          x2={cx}
+          y2={cyOf(lastBox)}
+          stroke={WF_LINE}
+          strokeWidth={3}
+          strokeLinecap="round"
+        />,
+      );
+      for (let i = 0; i + 1 < trunkIds.length; i++) {
+        const a = geom.nodes[trunkIds[i] ?? ""];
+        const b = geom.nodes[trunkIds[i + 1] ?? ""];
+        if (!a || !b) continue;
+        lines.push(
+          <polygon
+            key={`arrow-${i}`}
+            points={`${cx - 6},${b.top - 13} ${cx + 6},${b.top - 13} ${cx},${b.top - 4}`}
+            fill={WF_LINE}
+          />,
+        );
+      }
+      const sidePath = (
+        fromRight: number,
+        fromCy: number,
+        side: GBox,
+      ): string =>
+        `M ${fromRight} ${fromCy} H ${side.left - 16} V ${side.top + side.height / 2} H ${side.left - 3}`;
+      const arrowAt = (x: number, cy: number, fill: string, key: string) => (
+        <polygon
+          key={key}
+          points={`${x - 9},${cy - 5} ${x - 9},${cy + 5} ${x},${cy}`}
+          fill={fill}
+        />
+      );
+      for (const items of sideByRow.values()) {
+        for (const item of items) {
+          const side = geom.sides[item.key];
+          if (!side) continue;
+          const sideCy = side.top + side.height / 2;
+          if (item.type === "seat") {
+            const forkBox = item.detail.forkFrom
+              ? geom.nodes[item.detail.forkFrom]
+              : undefined;
+            if (forkBox) {
+              lines.push(
+                <path
+                  key={`fork-${item.key}`}
+                  d={sidePath(forkBox.left + forkBox.width, cyOf(forkBox), side)}
+                  fill="none"
+                  stroke={WF_LINE}
+                  strokeWidth={2.5}
+                  strokeLinejoin="round"
+                />,
+                arrowAt(side.left - 2, sideCy, WF_LINE, `fork-arrow-${item.key}`),
+              );
+            }
+            const merge = item.detail.mergeBefore;
+            const mergeIdx = merge ? trunkIds.indexOf(merge) : -1;
+            const mergeBox = mergeIdx >= 0 ? geom.nodes[trunkIds[mergeIdx] ?? ""] : undefined;
+            const prevBox = mergeIdx > 0 ? geom.nodes[trunkIds[mergeIdx - 1] ?? ""] : undefined;
+            if (mergeBox && prevBox) {
+              const mergeY = (prevBox.top + prevBox.height + mergeBox.top) / 2;
+              const seatCx = side.left + side.width / 2;
+              lines.push(
+                <path
+                  key={`merge-${item.key}`}
+                  d={`M ${seatCx} ${side.top + side.height} V ${mergeY} H ${cx}`}
+                  fill="none"
+                  stroke={WF_LINE}
+                  strokeWidth={2.5}
+                  strokeLinejoin="round"
+                />,
+                <circle
+                  key={`merge-dot-${item.key}`}
+                  cx={cx}
+                  cy={mergeY}
+                  r={5}
+                  fill={WF_LINE_DEEP}
+                  stroke="#fff"
+                  strokeWidth={1.5}
+                />,
+              );
+            }
+          } else if (item.type === "optional") {
+            const anchorBox = geom.nodes[item.anchor];
+            if (anchorBox) {
+              lines.push(
+                <path
+                  key={`opt-${item.key}`}
+                  d={sidePath(anchorBox.left + anchorBox.width, cyOf(anchorBox), side)}
+                  fill="none"
+                  stroke={WF_LINE_OPT}
+                  strokeWidth={2.5}
+                  strokeDasharray="7 6"
+                  strokeLinejoin="round"
+                />,
+                arrowAt(side.left - 2, sideCy, WF_LINE_OPT, `opt-arrow-${item.key}`),
+              );
+            }
+          } else {
+            // 普通分支：从锚点节点实线分出到分支卡，不汇回主干。
+            const anchorBox = geom.nodes[item.anchor];
+            if (anchorBox) {
+              lines.push(
+                <path
+                  key={`br-${item.key}`}
+                  d={sidePath(anchorBox.left + anchorBox.width, cyOf(anchorBox), side)}
+                  fill="none"
+                  stroke={WF_LINE}
+                  strokeWidth={2.5}
+                  strokeLinejoin="round"
+                />,
+                arrowAt(side.left - 2, sideCy, WF_LINE, `br-arrow-${item.key}`),
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return (
+    <div className="wf-graph" ref={rootRef}>
+      {geom
+        ? bandGroups.map((g, gi) => {
+            const firstRow = g.rowIds.length ? geom.rows[g.rowIds[0] ?? ""] : undefined;
+            const lastRow = g.rowIds.length ? geom.rows[g.rowIds[g.rowIds.length - 1] ?? ""] : undefined;
+            if (!firstRow || !lastRow || g.stage == null) return null;
+            const top = Math.max(0, firstRow.top - 8);
+            const height = lastRow.top + lastRow.height + 8 - top;
+            return (
+              <div
+                key={`band-${gi}`}
+                className="wf-graph-band"
+                style={{ top, height, background: WF_GRAPH_BAND_BG[(g.stage - 1) % WF_GRAPH_BAND_BG.length] }}
+                aria-hidden="true"
+              >
+                <span className="wf-graph-band-label">
+                  阶段{g.stage} {wf.stages?.[g.stage - 1] ?? ""}
+                </span>
+              </div>
+            );
+          })
+        : null}
+      {geom ? (
+        <svg
+          className="wf-graph-lines"
+          width={geom.w}
+          height={geom.h}
+          viewBox={`0 0 ${geom.w} ${geom.h}`}
+          aria-hidden="true"
+        >
+          {lines}
+        </svg>
+      ) : null}
+      {trunkSteps.map((s) => {
+        const rowId = nodeIdOf(s);
+        const items = sideByRow.get(rowId) ?? [];
+        return (
+          <div className="wf-graph-row" data-grow={rowId} key={`${wf.id}-row-${s.index}`}>
+            <div className="wf-graph-bandcell" aria-hidden="true" />
+            <div className="wf-graph-trunkcell" data-gnode={rowId}>
+              {renderNode(s.name, s.stepNo, false, s.detail)}
+            </div>
+            <div className="wf-graph-sidecell">
+              {items.map((item) =>
+                item.type === "seat" ? (
+                  <div key={item.key} data-gside={item.key} className="wf-graph-sidewrap">
+                    {renderSeatCard(item.detail)}
+                  </div>
+                ) : item.type === "optional" ? (
+                  <div key={item.key} data-gside={item.key} className="wf-graph-sidewrap">
+                    {renderOptionalCard(item.entry)}
+                  </div>
+                ) : (
+                  <div key={item.key} data-gside={item.key} className="wf-graph-sidewrap">
+                    {renderNode(item.entry.name, undefined, true)}
+                  </div>
+                ),
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 /* ── 技能图鉴 v2：标签＋工作流＋通用/专属（框架 WORKFLOWS-V2 定版） ──
-   结构：顶部总览常驻（三数分开、永不相加＋搜索）→ 分区切换（通用技能｜
-   业务专属）→ 通用区事件标签点选（一次只显示一个标签）→ 每个标签下先列
-   工作流步骤链、末尾「零散工具」格放没进流程的卡，全量卡不丢。
+   呈现（框架定版，v67）：图鉴顶部一张「筛选台」卡固定 3 行——第 1 行
+   分区切换（通用技能｜业务专属）＋搜索＋添加 Skill／新建工作流；第 2 行
+   分类 chips（通用＝事件标签，专属＝公司业务／个人自媒体）；第 3 行
+   当前分类的工作流选择条（名字＋步数）。筛选台下方是常驻「画板」：
+   外壳（画板头＋点格底）永远在原位挂载、只换内部内容——选中工作流
+   渲染它的树；分类没有工作流但有 Skill 时画板里排该分类的 Skill 卡
+   （只有一个就一张）；既无工作流也无 Skill 时画板显示空状态（分类
+   说明＋暂无工作流＋新建工作流入口）。零散工具（没进流程的卡）归
+   当前分类、放画板下方，全量卡不丢。搜索时画板换成命中的 Skill
+   结果网格，选择条过滤到命中的工作流、可点选进画板；清空搜索回到
+   画板态。
    本体唯一：数据源仍是 SKILL_CATALOG＋现有工具卡（WoolTile）；工作流步骤
    按名引用本体，本体在别处时渲染引用卡，点击跳回本体定位高亮。
    计数口径（条目数）：通用＝各标签之和（合并 Skill 按 MERGED_SKILLS_BY_
@@ -2041,6 +2402,11 @@ function SkillAtlas({ category, providerTiles }: {
   const [wfFormOpen, setWfFormOpen] = useState(false);
   const [confirmDelWf, setConfirmDelWf] = useState<string | null>(null);
   const [confirmDelLoose, setConfirmDelLoose] = useState<string | null>(null);
+  // 筛选台＋画板（框架定版）：专属区当前组、画板选中工作流（按
+  // 「分区:分类」键分开记）、搜索态点选的工作流
+  const [exclGroup, setExclGroup] = useState<"company" | "personal">("company");
+  const [pickedWf, setPickedWf] = useState<Record<string, string>>({});
+  const [searchPick, setSearchPick] = useState<string | null>(null);
 
   // ── 用户数据层（规格 §7 双层模型）：出厂目录/注册表只读，自加 Skill 与
   // 自建工作流从服务端读回、与出厂条目同形态合并呈现、同格按 calls 排序 ──
@@ -2151,7 +2517,34 @@ function SkillAtlas({ category, providerTiles }: {
     const loc = locateSkill(name);
     if (!loc) return;
     setZone(loc.zone);
-    if (loc.zone === "general") setTab(loc.tab);
+    if (loc.zone === "general") {
+      setTab(loc.tab);
+      // 本体若是某条工作流的步骤节点，画板同步切到那条线，本体才可见
+      const host = allWorkflows.find(
+        (w) =>
+          w.zone === "general" &&
+          w.tab === loc.tab &&
+          skillByName.get(name)?.column === loc.tab &&
+          workflowSkillNames(w).includes(name),
+      );
+      if (host) setPickedWf((m) => ({ ...m, [`g:${loc.tab}`]: host.id }));
+    } else {
+      const u = userSkillByName.get(name);
+      const grp: "company" | "personal" =
+        u?.tab === "personal" || u?.tab === "company"
+          ? u.tab
+          : name === "douyin-personal-publishing"
+            ? "personal"
+            : "company";
+      setExclGroup(grp);
+      const host = allWorkflows.find(
+        (w) =>
+          w.zone === "exclusive" &&
+          w.tab === grp &&
+          workflowSkillNames(w).includes(name),
+      );
+      if (host) setPickedWf((m) => ({ ...m, [`x:${grp}`]: host.id }));
+    }
     setHighlightProvider(null);
     setHighlightSkill(name);
   };
@@ -2164,7 +2557,7 @@ function SkillAtlas({ category, providerTiles }: {
       document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "center" });
     }, 60);
     return () => window.clearTimeout(t);
-  }, [highlightSkill, highlightProvider, zone, tab]);
+  }, [highlightSkill, highlightProvider, zone, tab, exclGroup, pickedWf]);
 
   // ── 搜索：按名/用途过滤当前视图 ──
   const q = query.trim().toLowerCase();
@@ -2192,31 +2585,35 @@ function SkillAtlas({ category, providerTiles }: {
   };
 
   // 渲染一条工作流：独立成区——实色头（线名＋用途＋适用＋步数/点亮）＋
-  // 点阵画布（旧线横排滚动，有阶段数据时按阶段纵向堆叠、节点换行）。currentTab＝当前
+  // 点阵画布（全部工作流统一走 WorkflowGraph 竖版主干树）。currentTab＝当前
   // 所在标签/组键：步骤本体与当前处同标签时是本体节点，否则是引用节点；
   // 步骤带 branches 时该节点向右一对多分叉，分支节点同款。
-  const renderWorkflow = (wf: Workflow, currentTab: SkillColumn | "company" | "personal") => {
+  // full=true：画板态整树渲染（不按搜索词过滤步骤、永不返回 null）；
+  // 默认口径保留搜索过滤语义（现已无调用方走默认口径，留作兜底）。
+  const renderWorkflow = (wf: Workflow, currentTab: SkillColumn | "company" | "personal", full = false) => {
     const accent = WF_NODE_ACCENTS[currentTab] ?? "#7d9db0";
-    const allSteps = wf.steps.map((step, i) => ({
+    const allSteps: WfStepItem[] = wf.steps.map((step, i) => ({
       name: stepSkillName(step),
       branches: stepBranches(step),
+      branchEntries: stepBranchEntries(step),
       stepNo: i + 1,
       index: i,
       detail: typeof step === "string" ? undefined : step,
     }));
-    const staged = allSteps.some(({ detail }) => detail?.stage != null);
-    const steps = allSteps.filter(({ name, detail }) => {
-      const skill = skillByName.get(name);
-      const merged = MERGED_SKILL_INFO[name];
-      const stepContext = [
-        detail?.node,
-        detail?.note,
-        detail?.stage != null ? wf.stages?.[detail.stage - 1] : undefined,
-      ].filter(Boolean).join(" ");
-      return matches(name, skill?.desc ?? merged?.desc ?? "") ||
-        (detail != null && matches(detail.title ?? "", stepContext));
-    });
-    if (q !== "" && steps.length === 0 && !wf.title.toLowerCase().includes(q)) return null;
+    const steps = full
+      ? allSteps
+      : allSteps.filter(({ name, detail }) => {
+          const skill = skillByName.get(name);
+          const merged = MERGED_SKILL_INFO[name];
+          const stepContext = [
+            detail?.node,
+            detail?.note,
+            detail?.stage != null ? wf.stages?.[detail.stage - 1] : undefined,
+          ].filter(Boolean).join(" ");
+          return matches(name, skill?.desc ?? merged?.desc ?? "") ||
+            (detail != null && matches(detail.title ?? "", stepContext));
+        });
+    if (!full && q !== "" && steps.length === 0 && !wf.title.toLowerCase().includes(q)) return null;
     const branchCount = allSteps.reduce((n, s) => n + s.branches.length, 0);
 
     const renderNode = (name: string, stepNo: number | undefined, branch: boolean, detail?: (typeof allSteps)[number]["detail"]) => {
@@ -2313,36 +2710,51 @@ function SkillAtlas({ category, providerTiles }: {
         />
       );
     };
-    const renderStep = ({ name, branches, stepNo, index, detail }: (typeof allSteps)[number], i: number) => (
-      <li key={`${wf.id}-${index}`} className={`wf-step-item${detail?.kind === "seat" ? " wf-step-seat" : ""}`}>
-        {i > 0 && detail?.kind !== "seat" ? <span className="wf-link" aria-hidden="true" /> : null}
-        <div className="wf-step-main">
-          {renderNode(name, stepNo, false, detail)}
-          {branches.length > 0 ? (
-            <div className="wf-branch-stack">
-              {branches.map((b, branchIndex) => (
-                <div key={`${wf.id}-${index}-br-${branchIndex}`} className="wf-branch-item">
-                  {renderNode(b, undefined, true)}
-                </div>
-              ))}
-            </div>
+    // 图结构里的席位卡：沿用席位浅金虚线皮肤，做成正常卡片尺寸挂侧边。
+    const renderSeatCard = (detail: NonNullable<WfStepItem["detail"]>) => {
+      const name = detail.skill ?? "";
+      const skill = name ? skillByName.get(name) : undefined;
+      const merged = name ? MERGED_SKILL_INFO[name] : undefined;
+      return (
+        <div className="wf-graph-seat">
+          <div className="wf-graph-seat-head">
+            <span className="wf-node-chip">{detail.node ?? "席位"}</span>
+            <strong>{detail.title ?? name}</strong>
+          </div>
+          {name ? <span className="wf-seat-skill">{name}</span> : null}
+          {name && !skill && !merged ? (
+            <span className="wf-node-unregistered-label">目录未登记</span>
           ) : null}
+          {detail.note ? <span className="wf-seat-note">{detail.note}</span> : null}
         </div>
-      </li>
-    );
-    // 连续阶段按源顺序分组，过滤后也保留原步序及 key，不按技能名合并。
-    const stageGroups: Array<{ stage: number | undefined; steps: typeof allSteps }> = [];
-    if (staged) {
-      for (const step of steps) {
-        const previous = stageGroups[stageGroups.length - 1];
-        if (previous && previous.stage === step.detail?.stage) previous.steps.push(step);
-        else stageGroups.push({ stage: step.detail?.stage, steps: [step] });
-      }
-    }
-
-    return (
-      <section key={wf.id} className="wf-canvas-block" aria-labelledby={`wf-${wf.id}`}>
-        <div className="wf-canvas-head">
+      );
+    };
+    // 图结构里的可选支线卡：灰虚线边＋「可选」标，分出后不汇回。
+    const renderOptionalCard = (entry: WorkflowBranchEntry) => {
+      const skill = entry.name ? skillByName.get(entry.name) : undefined;
+      const merged = entry.name ? MERGED_SKILL_INFO[entry.name] : undefined;
+      return (
+        <article
+          className="wf-graph-opt"
+          aria-label={`可选支线：${entry.title ?? entry.name}${entry.name ? `，${entry.name}` : ""}`}
+        >
+          <div className="wf-graph-opt-head">
+            <span className="wf-node-chip">可选</span>
+            <strong>{entry.title ?? entry.name}</strong>
+          </div>
+          {entry.name ? <span className="wf-graph-opt-skill">{entry.name}</span> : null}
+          {skill || merged ? (
+            <p className="wf-graph-opt-desc">{skill?.desc ?? merged?.desc}</p>
+          ) : null}
+        </article>
+      );
+    };
+    // 全部工作流统一走图结构渲染（v2 形态）：有阶段数据的带左侧段名带，
+    // 无阶段数据的是一条直主干；seat/gate/可选/分支标记按数据规则分叉。
+    // 返回 {head, body} 两件套，装进常驻画板外壳（外壳不随内容卸载）。
+    return {
+      head: (
+        <>
           <div className="wf-canvas-title-row">
             <span className="wf-canvas-badge" style={{ background: accent }} aria-hidden="true">
               {wf.title.charAt(0)}
@@ -2383,22 +2795,18 @@ function SkillAtlas({ category, providerTiles }: {
           </div>
           <p className="wf-canvas-purpose">{wf.purpose}</p>
           <p className="wf-canvas-applies">适用：{wf.appliesTo}</p>
-        </div>
-        <div className={`wf-canvas-scroll${staged ? " wf-stages" : ""}`}>
-          {staged ? stageGroups.map(({ stage, steps: stageSteps }, groupIndex) => (
-            <section className="wf-stage" key={`${wf.id}-stage-${groupIndex}`} aria-labelledby={`${wf.id}-stage-${groupIndex}`}>
-              <h5 className="wf-stage-head" id={`${wf.id}-stage-${groupIndex}`}>
-                {stage != null ? <span className="wf-stage-no">{stage}</span> : null}
-                {stage != null ? (wf.stages?.[stage - 1] ?? `阶段 ${stage}`) : "未分阶段"}
-              </h5>
-              <ol className="wf-chain">{stageSteps.map(renderStep)}</ol>
-            </section>
-          )) : (
-            <ol className="wf-chain">{steps.map(renderStep)}</ol>
-          )}
-        </div>
-      </section>
-    );
+        </>
+      ),
+      body: (
+        <WorkflowGraph
+          wf={wf}
+          steps={steps}
+          renderNode={renderNode}
+          renderSeatCard={renderSeatCard}
+          renderOptionalCard={renderOptionalCard}
+        />
+      ),
+    };
   };
 
   // 某标签下：工作流（先列）＋零散工具（末尾）。返回 { workflows, loose }
@@ -2441,12 +2849,141 @@ function SkillAtlas({ category, providerTiles }: {
       : { onHideFactory: (name: string) => hideFactorySkill.mutate(name) };
   };
 
-  const renderGeneralTab = (key: SkillColumn) => {
-    const workflows = allWorkflows.filter(
-      (wf) => wf.zone === "general" && wf.tab === key,
-    )
+  // ── 筛选台＋画板（框架定版）：上面选、下面看 ──
+  // 当前分类的工作流（出厂＋自建同列，现行 calls 排序）；选中态按
+  // 「分区:分类」键分开记，切换分区/分类/工作流只换画板内容。
+  const workflowsOf = (z: "general" | "exclusive", key: string): Workflow[] =>
+    allWorkflows
+      .filter((wf) => wf.zone === z && wf.tab === key)
       .slice()
       .sort(byCallsWf);
+  const catKey = zone === "general" ? `g:${tab}` : `x:${exclGroup}`;
+  const catWfs = workflowsOf(zone, zone === "general" ? tab : exclGroup);
+  const selectedWf =
+    catWfs.find((wf) => wf.id === pickedWf[catKey]) ?? catWfs[0] ?? null;
+  const pickWf = (id: string) => {
+    setPickedWf((m) => ({ ...m, [catKey]: id }));
+    if (q !== "") setSearchPick(id);
+  };
+  // 搜索时的工作流命中：标题命中，或任一步骤的 Skill 名/简介命中
+  const wfMatchesQuery = (wf: Workflow): boolean => {
+    if (wf.title.toLowerCase().includes(q)) return true;
+    return wf.steps.some((step) => {
+      const name = stepSkillName(step);
+      const skill = skillByName.get(name);
+      const merged = MERGED_SKILL_INFO[name];
+      return matches(name, skill?.desc ?? merged?.desc ?? "");
+    });
+  };
+  const stripWfs = q === "" ? catWfs : catWfs.filter(wfMatchesQuery);
+  const stripSelectedId =
+    q !== "" && searchPick && stripWfs.some((wf) => wf.id === searchPick)
+      ? searchPick
+      : selectedWf?.id;
+
+  // 专属区某组的本体 Skill（出厂分组口径＋同组自加 Skill）
+  const exclusiveGroupSkills = (g: "company" | "personal"): Skill[] => [
+    ...(g === "company"
+      ? exclusiveSkills.filter(
+          (s) => s.name !== "douyin-personal-publishing" && !hiddenFactory.has(s.name),
+        )
+      : exclusiveSkills.filter(
+          (s) => s.name === "douyin-personal-publishing" && !hiddenFactory.has(s.name),
+        )),
+    ...userSkills
+      .filter((u) => u.zone === "exclusive" && u.tab === g)
+      .map(userSkillAsSkill),
+  ];
+
+  // 搜索命中 Skill 的结果（装进常驻画板）：本体 Skill 卡＋合并 Skill 卡
+  // （合成卡，本体在底层甲板宿主卡上，卡上注明）；底层甲板再附命中的
+  // 工具卡。返回命中计数＋网格本体，无命中返回 null。
+  const searchResultParts = (skills: Skill[], withProviders: boolean) => {
+    const hits = skills.filter((s) => matches(s.name, s.desc)).sort(byCallsSkill);
+    const mergedHits: Skill[] =
+      zone === "general"
+        ? Object.entries(MERGED_SKILL_INFO)
+            .filter(([name, info]) => info.countTab === tab && matches(name, info.desc))
+            .map(([name, info]) => ({
+              name,
+              desc: info.desc,
+              column: tab,
+              sub: "合并",
+              installed: true,
+              calls: info.calls,
+              lastUsed: 0,
+            }))
+        : [];
+    const provHits = withProviders
+      ? providerTiles.filter(({ name }) => name.toLowerCase().includes(q))
+      : [];
+    if (hits.length === 0 && mergedHits.length === 0 && provHits.length === 0) return null;
+    return {
+      skillCount: hits.length + mergedHits.length,
+      providerCount: provHits.length,
+      body: (
+        <>
+          {hits.length + mergedHits.length > 0 ? (
+            <div className="skill-loose-grid">
+              {[...hits, ...mergedHits].map((s) => {
+                const merged = MERGED_SKILL_INFO[s.name];
+                return (
+                  <SkillTile
+                    key={s.name}
+                    skill={s}
+                    exclusive={zone === "exclusive"}
+                    reverseNote={
+                      merged
+                        ? `本体：底层甲板「${merged.hostProviderName}」卡`
+                        : reverseNoteFor(s.name)
+                    }
+                    highlighted={highlightSkill === s.name}
+                    {...(merged ? {} : tilePropsFor(s))}
+                  />
+                );
+              })}
+            </div>
+          ) : null}
+          {provHits.length > 0 ? (
+            <div className="qs-wall mt-3">
+              {provHits.map(({ name, node }) => (
+                <div key={name}>{node}</div>
+              ))}
+            </div>
+          ) : null}
+        </>
+      ),
+    };
+  };
+
+  // 写内容与文档的本体卡网格：该标签的本体卡也是短剧生产线的第 2 步；
+  // 有工作流时退到画板下方，没有工作流时它就是画板内容
+  const renderWritingGrid = (key: SkillColumn) => (
+    <section className="wf-block" aria-label="写内容与文档本体卡">
+      <div className="wf-head">
+        <h4>本体卡</h4>
+        <span className="wf-purpose">这个标签的本体卡，也是短剧生产线的第 2 步。</span>
+      </div>
+      <div className="skill-loose-grid">
+        {tabBodySkills(key)
+          .filter((s) => matches(s.name, s.desc))
+          .sort(byCallsSkill)
+          .map((s) => (
+            <SkillTile
+              key={s.name}
+              skill={s}
+              reverseNote={reverseNoteFor(s.name)}
+              highlighted={highlightSkill === s.name}
+              {...tilePropsFor(s)}
+            />
+          ))}
+      </div>
+    </section>
+  );
+
+  // 零散工具（通用区，画板下方）：默认折叠，搜索命中/跳转定位时自动
+  // 展开——现行口径原样保留（搜索态由画板区的结果网格承接命中项）
+  const renderLooseGeneral = (key: SkillColumn) => {
     const inFlow = bodyStepsOf(key);
     const loose = tabBodySkills(key)
       .filter((s) => !inFlow.has(s.name) && matches(s.name, s.desc))
@@ -2455,292 +2992,385 @@ function SkillAtlas({ category, providerTiles }: {
       key === "L0"
         ? providerTiles.filter(({ name }) => q === "" || name.toLowerCase().includes(q))
         : [];
-    const wfNodes = workflows.map((wf) => renderWorkflow(wf, key));
-    const hasWf = wfNodes.some((n) => n != null);
-    const isWriting = key === "E";
+    if (loose.length === 0 && looseProviders.length === 0 && q !== "") return null;
+    const looseCount = loose.length + looseProviders.length;
+    const autoOpen =
+      (q !== "" && looseCount > 0) ||
+      (highlightSkill != null && loose.some((s) => s.name === highlightSkill)) ||
+      (highlightProvider != null &&
+        looseProviders.some(({ name }) => name === highlightProvider));
+    const open = looseToggles[key] ?? autoOpen;
     return (
-      <div key={key}>
-        {wfNodes}
-        {isWriting ? (
-          <section className="wf-block" aria-label="写内容与文档本体卡">
-            <div className="wf-head">
-              <h4>本体卡</h4>
-              <span className="wf-purpose">这个标签只有 1 条本体卡，也是短剧生产线的第 2 步。</span>
-            </div>
-            <div className="skill-loose-grid">
-              {tabBodySkills(key)
-                .filter((s) => matches(s.name, s.desc))
-                .sort(byCallsSkill)
-                .map((s) => (
-                  <SkillTile
-                    key={s.name}
-                    skill={s}
-                    reverseNote={reverseNoteFor(s.name)}
-                    highlighted={highlightSkill === s.name}
-                    {...tilePropsFor(s)}
-                  />
-                ))}
-            </div>
-          </section>
-        ) : null}
-        {!isWriting && (loose.length > 0 || looseProviders.length > 0 || q === "") ? (
-          <section className="wf-block" aria-label={`${tabTitle(key)}零散工具`}>
-            {(() => {
-              const looseCount = loose.length + looseProviders.length;
-              const autoOpen =
-                (q !== "" && looseCount > 0) ||
-                (highlightSkill != null && loose.some((s) => s.name === highlightSkill)) ||
-                (highlightProvider != null &&
-                  looseProviders.some(({ name }) => name === highlightProvider));
-              const open = looseToggles[key] ?? autoOpen;
-              return (
-                <>
-                  <div className="wf-head">
-                    <h4>零散工具</h4>
-                    <span className="wf-purpose">零散工具 {looseCount} 个</span>
-                    <button
-                      type="button"
-                      aria-expanded={open}
-                      onClick={() =>
-                        setLooseToggles((t) => ({ ...t, [key]: !open }))
-                      }
-                      className="ml-auto min-h-8 rounded-full px-3 text-xs font-semibold text-[var(--text)] ring-1 ring-[var(--border)]"
+      <section className="wf-block" aria-label={`${tabTitle(key)}零散工具`}>
+        <div className="wf-head">
+          <h4>零散工具</h4>
+          <span className="wf-purpose">零散工具 {looseCount} 个</span>
+          <button
+            type="button"
+            aria-expanded={open}
+            onClick={() => setLooseToggles((t) => ({ ...t, [key]: !open }))}
+            className="ml-auto min-h-8 rounded-full px-3 text-xs font-semibold text-[var(--text)] ring-1 ring-[var(--border)]"
+          >
+            {open ? "收起" : "展开"}
+          </button>
+        </div>
+        {open ? (
+          <>
+            {loose.length > 0 ? (
+              <ul className="skill-loose-list">
+                {loose.map((s) => {
+                  const note = reverseNoteFor(s.name);
+                  // 只标注跨标签参与的流程，同标签流程里已在上方链中呈现
+                  const crossNote = note && !inFlow.has(s.name) ? note : undefined;
+                  const u = userSkillByName.get(s.name);
+                  return (
+                    <li
+                      key={s.name}
+                      id={`skill-body-${s.name}`}
+                      className={`skill-loose-row${highlightSkill === s.name ? " skill-highlighted" : ""}`}
                     >
-                      {open ? "收起" : "展开"}
-                    </button>
-                  </div>
-                  {open ? (
-                    <>
-                      {loose.length > 0 ? (
-                        <ul className="skill-loose-list">
-                          {loose.map((s) => {
-                            const note = reverseNoteFor(s.name);
-                            // 只标注跨标签参与的流程，同标签流程里已在上方链中呈现
-                            const crossNote =
-                              note && !inFlow.has(s.name) ? note : undefined;
-                            const u = userSkillByName.get(s.name);
-                            return (
-                              <li
-                                key={s.name}
-                                id={`skill-body-${s.name}`}
-                                className={`skill-loose-row${highlightSkill === s.name ? " skill-highlighted" : ""}`}
-                              >
-                                <span className="skill-loose-name">{s.name}</span>
-                                <span className="skill-loose-desc">
-                                  {s.desc}
-                                  {crossNote ? `（${crossNote}）` : ""}
-                                </span>
-                                <span className="skill-loose-calls">调用 {s.calls} 次</span>
-                                {u ? (
-                                  <span className="skill-loose-actions">
-                                    <button type="button" onClick={() => openEditSkill(u)}>
-                                      编辑
-                                    </button>
-                                    {confirmDelLoose === s.name ? (
-                                      <button
-                                        type="button"
-                                        className="danger"
-                                        onClick={() => delUserSkill.mutate(u.id)}
-                                      >
-                                        确认删除
-                                      </button>
-                                    ) : (
-                                      <button
-                                        type="button"
-                                        onClick={() => setConfirmDelLoose(s.name)}
-                                      >
-                                        删除
-                                      </button>
-                                    )}
-                                  </span>
-                                ) : (
-                                  <span className="skill-loose-actions">
-                                    <button
-                                      type="button"
-                                      onClick={() => hideFactorySkill.mutate(s.name)}
-                                    >
-                                      隐藏
-                                    </button>
-                                  </span>
-                                )}
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      ) : null}
-                      {looseProviders.length > 0 ? (
-                        <div className="qs-wall mt-3">
-                          {looseProviders.map(({ name, node }) => (
-                            <div
-                              key={name}
-                              id={`atlas-provider-${name}`}
-                              className={highlightProvider === name ? "skill-highlighted" : undefined}
+                      <span className="skill-loose-name">{s.name}</span>
+                      <span className="skill-loose-desc">
+                        {s.desc}
+                        {crossNote ? `（${crossNote}）` : ""}
+                      </span>
+                      <span className="skill-loose-calls">调用 {s.calls} 次</span>
+                      {u ? (
+                        <span className="skill-loose-actions">
+                          <button type="button" onClick={() => openEditSkill(u)}>
+                            编辑
+                          </button>
+                          {confirmDelLoose === s.name ? (
+                            <button
+                              type="button"
+                              className="danger"
+                              onClick={() => delUserSkill.mutate(u.id)}
                             >
-                              {node}
-                            </div>
-                          ))}
-                        </div>
-                      ) : null}
-                      {loose.length === 0 && looseProviders.length === 0 ? (
-                        <p className="text-sm text-[var(--dim)]">当前搜索下没有零散工具。</p>
-                      ) : null}
-                    </>
-                  ) : null}
-                </>
-              );
-            })()}
-          </section>
+                              确认删除
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDelLoose(s.name)}
+                            >
+                              删除
+                            </button>
+                          )}
+                        </span>
+                      ) : (
+                        <span className="skill-loose-actions">
+                          <button
+                            type="button"
+                            onClick={() => hideFactorySkill.mutate(s.name)}
+                          >
+                            隐藏
+                          </button>
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : null}
+            {looseProviders.length > 0 ? (
+              <div className="qs-wall mt-3">
+                {looseProviders.map(({ name, node }) => (
+                  <div
+                    key={name}
+                    id={`atlas-provider-${name}`}
+                    className={highlightProvider === name ? "skill-highlighted" : undefined}
+                  >
+                    {node}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            {loose.length === 0 && looseProviders.length === 0 ? (
+              <p className="text-sm text-[var(--dim)]">当前搜索下没有零散工具。</p>
+            ) : null}
+          </>
         ) : null}
-        {!hasWf && !isWriting && loose.length === 0 && looseProviders.length === 0 && q !== "" ? (
-          <p className="mt-3 text-sm text-[var(--dim)]">当前视图里没有匹配的技能。</p>
-        ) : null}
-      </div>
+      </section>
     );
   };
 
-  const renderExclusive = () => {
-    const companyWf = allWorkflows.filter(
-      (wf) => wf.zone === "exclusive" && wf.tab === "company",
-    )
-      .slice()
-      .sort(byCallsWf);
-    const personalWf = allWorkflows.filter(
-      (wf) => wf.zone === "exclusive" && wf.tab === "personal",
-    )
-      .slice()
-      .sort(byCallsWf);
-    const inFlow = new Set<string>();
-    for (const wf of [...companyWf, ...personalWf])
-      for (const n of workflowSkillNames(wf)) inFlow.add(n);
-    return (
-      <div>
-        {EXCLUSIVE_GROUPS.map((group) => {
-          const groupSkills = [
-            ...(group.key === "company"
-              ? exclusiveSkills.filter(
-                  (s) => s.name !== "douyin-personal-publishing" && !hiddenFactory.has(s.name),
-                )
-              : exclusiveSkills.filter(
-                  (s) => s.name === "douyin-personal-publishing" && !hiddenFactory.has(s.name),
-                )),
-            ...userSkills
-              .filter((u) => u.zone === "exclusive" && u.tab === group.key)
-              .map(userSkillAsSkill),
-          ];
-          const loose = groupSkills
-            .filter((s) => !inFlow.has(s.name) && matches(s.name, s.desc))
-            .sort(byCallsSkill);
-          const groupWf = group.key === "company" ? companyWf : personalWf;
-          return (
-            <section key={group.key} className="wf-block" aria-labelledby={`excl-${group.key}`}>
-              <div className="wf-head">
-                <h4 id={`excl-${group.key}`}>{group.title}</h4>
-              </div>
-              {groupWf.map((wf) => renderWorkflow(wf, group.key))}
-              {loose.length > 0 ? (
-                <div className="skill-loose-grid">
-                  {loose.map((s) => (
-                    <SkillTile
-                      key={s.name}
-                      skill={s}
-                      exclusive
-                      highlighted={highlightSkill === s.name}
-                      {...tilePropsFor(s)}
-                    />
-                  ))}
-                </div>
-              ) : null}
-              {groupSkills.length === 0 && groupWf.length === 0 ? (
-                <p className="text-sm text-[var(--dim)]">这一组还没有技能。</p>
-              ) : null}
-            </section>
-          );
-        })}
+  // ── 画板内容（常驻外壳，只换头与体，外壳永不卸载）──
+  // 三态：① 选中/命中工作流 → 树；② 分类没有工作流但有 Skill → 画板头
+  // 挂分类名＋「共 X 个技能 · 暂无工作流」，点格底上排该分类的 Skill 卡
+  // （只有一个就只排一张）；③ 既无工作流也无 Skill（或搜索无命中）→
+  // 空状态（分类说明＋暂无工作流＋新建工作流入口）。搜索态沿用旧口径：
+  // 点过选择条看点中的线，否则先看命中 Skill 网格、再看首条命中线。
+  const canvasCategoryHead = (title: string, accent: string, meta: string) => (
+    <>
+      <div className="wf-canvas-title-row">
+        <span className="wf-canvas-badge" style={{ background: accent }} aria-hidden="true">
+          {title.charAt(0)}
+        </span>
+        <h4>{title}</h4>
+        <span className="wf-canvas-meta">{meta}</span>
       </div>
+      <p className="wf-canvas-purpose">这里放{title}相关的 Skill 和工作流。</p>
+    </>
+  );
+
+  const canvasParts = (): { head: ReactNode; body: ReactNode } => {
+    const isGeneral = zone === "general";
+    const key = isGeneral ? tab : exclGroup;
+    const title = isGeneral
+      ? tabTitle(tab)
+      : exclGroup === "company"
+        ? "公司业务"
+        : "个人自媒体";
+    const accent = WF_NODE_ACCENTS[key] ?? "#7d9db0";
+    const wfs = workflowsOf(zone, key);
+    const skills = isGeneral ? tabBodySkills(tab) : exclusiveGroupSkills(exclGroup);
+    if (q !== "") {
+      const picked = searchPick
+        ? wfs.find((wf) => wf.id === searchPick && wfMatchesQuery(wf))
+        : undefined;
+      const pickedParts = picked ? renderWorkflow(picked, key, true) : null;
+      if (pickedParts) return pickedParts;
+      const results = searchResultParts(skills, isGeneral && tab === "L0");
+      if (results) {
+        return {
+          head: canvasCategoryHead(
+            title,
+            accent,
+            `搜索「${query.trim()}」· 命中 ${results.skillCount} 个技能${
+              results.providerCount > 0 ? `、${results.providerCount} 张工具卡` : ""
+            }`,
+          ),
+          body: results.body,
+        };
+      }
+      const firstHit = wfs.find(wfMatchesQuery);
+      const hitParts = firstHit ? renderWorkflow(firstHit, key, true) : null;
+      if (hitParts) return hitParts;
+      return {
+        head: canvasCategoryHead(title, accent, `搜索「${query.trim()}」· 没有匹配`),
+        body: (
+          <div className="atlas-canvas-empty">
+            <p className="text-sm text-[var(--dim)]">当前视图里没有匹配的技能。</p>
+            <p className="atlas-canvas-empty-note">暂无工作流</p>
+            <button
+              type="button"
+              onClick={() => setWfFormOpen(true)}
+              className="min-h-9 rounded-full px-4 text-sm font-semibold text-[var(--text)] ring-1 ring-[var(--border)]"
+            >
+              ＋ 新建工作流
+            </button>
+          </div>
+        ),
+      };
+    }
+    const wf = wfs.find((w) => w.id === pickedWf[catKey]) ?? wfs[0];
+    if (wf) {
+      const parts = renderWorkflow(wf, key, true);
+      if (parts) return parts;
+    }
+    if (skills.length > 0) {
+      const sorted = skills.slice().sort(byCallsSkill);
+      return {
+        head: canvasCategoryHead(
+          title,
+          accent,
+          `共 ${skills.length} 个技能 · 暂无工作流`,
+        ),
+        body: (
+          <div className="skill-loose-grid">
+            {sorted.map((s) => (
+              <SkillTile
+                key={s.name}
+                skill={s}
+                exclusive={!isGeneral}
+                reverseNote={isGeneral ? reverseNoteFor(s.name) : undefined}
+                highlighted={highlightSkill === s.name}
+                {...tilePropsFor(s)}
+              />
+            ))}
+          </div>
+        ),
+      };
+    }
+    return {
+      head: canvasCategoryHead(title, accent, "暂无工作流"),
+      body: (
+        <div className="atlas-canvas-empty">
+          <p className="atlas-canvas-empty-note">暂无工作流</p>
+          <button
+            type="button"
+            onClick={() => setWfFormOpen(true)}
+            className="min-h-9 rounded-full px-4 text-sm font-semibold text-[var(--text)] ring-1 ring-[var(--border)]"
+          >
+            ＋ 新建工作流
+          </button>
+        </div>
+      ),
+    };
+  };
+  const canvas = canvasParts();
+
+  // 专属区零散工具（画板下方）：没进任何专属工作流的本体卡网格。
+  // 本组没有工作流时，组内 Skill 已由常驻画板承接，这里不再重复列。
+  const renderLooseExclusive = (g: "company" | "personal") => {
+    if (workflowsOf("exclusive", g).length === 0) return null;
+    const inFlow = new Set<string>();
+    for (const wf of allWorkflows) {
+      if (wf.zone !== "exclusive") continue;
+      for (const n of workflowSkillNames(wf)) inFlow.add(n);
+    }
+    const groupSkills = exclusiveGroupSkills(g);
+    const loose = groupSkills
+      .filter((s) => !inFlow.has(s.name) && matches(s.name, s.desc))
+      .sort(byCallsSkill);
+    if (loose.length === 0) {
+      return groupSkills.length === 0 && workflowsOf("exclusive", g).length === 0 ? (
+        <p className="mt-3 text-sm text-[var(--dim)]">这一组还没有技能。</p>
+      ) : null;
+    }
+    return (
+      <section className="wf-block" aria-label={`${g === "company" ? "公司业务" : "个人自媒体"}零散工具`}>
+        <div className="wf-head">
+          <h4>零散工具</h4>
+          <span className="wf-purpose">零散工具 {loose.length} 个</span>
+        </div>
+        <div className="skill-loose-grid">
+          {loose.map((s) => (
+            <SkillTile
+              key={s.name}
+              skill={s}
+              exclusive
+              highlighted={highlightSkill === s.name}
+              {...tilePropsFor(s)}
+            />
+          ))}
+        </div>
+      </section>
     );
   };
 
   return (
     <section aria-label={category.title} className="deck-board mb-6 last:mb-0">
-      {/* ── 头部第一行：标题＋搜索框（标题行只留标题，说明小字已按
-          2026-11-20 口径收掉） ── */}
+      {/* ── 头部：标题行保持现状（搜索已移入筛选台第 1 行） ── */}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <h2 className="text-base font-semibold text-[var(--text)]">
           {category.icon ? <DeckIcon name={category.icon} className="mr-1.5 inline h-5 w-5 align-[-4px] text-[#c9a227]" /> : null}
           {category.title}
         </h2>
-        <label className="skill-search ml-auto">
-          <span className="sr-only">搜索技能</span>
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="按技能名搜索当前视图…"
-            aria-label="搜索技能（按名过滤当前视图）"
-          />
-        </label>
       </div>
 
-      {/* ── 头部第二行：分区切换＋标签 pills 同行 ── */}
-      <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
-        <div className="skill-zone-switch" role="group" aria-label="技能分区切换">
-          <button
-            type="button"
-            aria-pressed={zone === "general"}
-            onClick={() => setZone("general")}
-            className={zone === "general" ? "skill-zone-btn skill-zone-btn-on" : "skill-zone-btn"}
-          >
-            通用技能
-          </button>
-          <button
-            type="button"
-            aria-pressed={zone === "exclusive"}
-            onClick={() => setZone("exclusive")}
-            className={zone === "exclusive" ? "skill-zone-btn skill-zone-btn-on" : "skill-zone-btn"}
-          >
-            业务专属
-          </button>
+      {/* ── 筛选台（图鉴顶部一张卡，固定 3 行）：第 1 行 分区＋搜索＋
+          添加；第 2 行 分类 chips；第 3 行 工作流选择条 ── */}
+      <div className="atlas-deck">
+        <div className="atlas-deck-row">
+          <div className="skill-zone-switch" role="group" aria-label="技能分区切换">
+            <button
+              type="button"
+              aria-pressed={zone === "general"}
+              onClick={() => setZone("general")}
+              className={zone === "general" ? "skill-zone-btn skill-zone-btn-on" : "skill-zone-btn"}
+            >
+              通用技能
+            </button>
+            <button
+              type="button"
+              aria-pressed={zone === "exclusive"}
+              onClick={() => setZone("exclusive")}
+              className={zone === "exclusive" ? "skill-zone-btn skill-zone-btn-on" : "skill-zone-btn"}
+            >
+              业务专属
+            </button>
+          </div>
+          <label className="skill-search">
+            <span className="sr-only">搜索技能</span>
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setSearchPick(null);
+              }}
+              placeholder="按技能名搜索当前视图…"
+              aria-label="搜索技能（按名过滤当前视图）"
+            />
+          </label>
+          <span className="ml-auto inline-flex gap-2">
+            <button
+              type="button"
+              aria-expanded={skillFormOpen}
+              onClick={() => {
+                setEditingSkill(null);
+                setSkillFormOpen((v) => !v);
+              }}
+              className="min-h-8 rounded-full px-3 text-xs font-semibold text-[var(--text)] ring-1 ring-[var(--border)]"
+            >
+              ＋ 添加 Skill
+            </button>
+            <button
+              type="button"
+              aria-expanded={wfFormOpen}
+              onClick={() => setWfFormOpen((v) => !v)}
+              className="min-h-8 rounded-full px-3 text-xs font-semibold text-[var(--text)] ring-1 ring-[var(--border)]"
+            >
+              ＋ 新建工作流
+            </button>
+          </span>
         </div>
-        {zone === "general" ? (
-          <div className="skill-v2-tabs" role="tablist" aria-label="按要做的事选标签">
-            {GENERAL_TABS.map((t) => {
-              const selected = tab === t.key;
-              return (
+        <div
+          className="atlas-deck-row"
+          role="tablist"
+          aria-label={zone === "general" ? "按要做的事选分类" : "业务专属分组"}
+        >
+          {zone === "general"
+            ? GENERAL_TABS.map((t) => (
                 <button
                   key={t.key}
                   type="button"
                   role="tab"
-                  aria-selected={selected}
+                  aria-selected={tab === t.key}
                   onClick={() => setTab(t.key)}
-                  className={selected ? "skill-tab-btn skill-tab-btn-on" : "skill-tab-btn"}
+                  className={tab === t.key ? "atlas-chip atlas-chip-on" : "atlas-chip"}
                 >
                   {t.title}
                 </button>
-              );
-            })}
-          </div>
-        ) : null}
-        <span className="ml-auto inline-flex gap-2">
-          <button
-            type="button"
-            aria-expanded={skillFormOpen}
-            onClick={() => {
-              setEditingSkill(null);
-              setSkillFormOpen((v) => !v);
-            }}
-            className="min-h-8 rounded-full px-3 text-xs font-semibold text-[var(--text)] ring-1 ring-[var(--border)]"
-          >
-            ＋ 添加 Skill
-          </button>
-          <button
-            type="button"
-            aria-expanded={wfFormOpen}
-            onClick={() => setWfFormOpen((v) => !v)}
-            className="min-h-8 rounded-full px-3 text-xs font-semibold text-[var(--text)] ring-1 ring-[var(--border)]"
-          >
-            ＋ 新建工作流
-          </button>
-        </span>
+              ))
+            : EXCLUSIVE_GROUPS.map((g) => (
+                <button
+                  key={g.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={exclGroup === g.key}
+                  onClick={() => setExclGroup(g.key)}
+                  className={exclGroup === g.key ? "atlas-chip atlas-chip-on" : "atlas-chip"}
+                >
+                  {g.title.replace(/组$/, "")}
+                </button>
+              ))}
+        </div>
+        <div className="atlas-deck-row" role="listbox" aria-label="选择工作流">
+          {stripWfs.length > 0 ? (
+            stripWfs.map((wf) => (
+              <button
+                key={wf.id}
+                type="button"
+                role="option"
+                aria-selected={stripSelectedId === wf.id}
+                onClick={() => pickWf(wf.id)}
+                className={stripSelectedId === wf.id ? "atlas-wf-chip atlas-wf-chip-on" : "atlas-wf-chip"}
+              >
+                {wf.title}
+                <span className="atlas-wf-meta">{wf.steps.length} 步</span>
+                {userWorkflowIds.has(wf.id) ? (
+                  <span className="atlas-wf-meta">自建</span>
+                ) : null}
+              </button>
+            ))
+          ) : (
+            <span className="text-xs text-[var(--dim)]">
+              {q !== "" ? "没有命中的工作流" : "这个分类还没有工作流"}
+            </span>
+          )}
+        </div>
       </div>
 
       {skillFormOpen ? (
@@ -2765,7 +3395,21 @@ function SkillAtlas({ category, providerTiles }: {
         />
       ) : null}
 
-      {zone === "general" ? renderGeneralTab(tab) : renderExclusive()}
+      {/* ── 画板（筛选台下方常驻外壳）：头＋点格底永远在原位挂载，
+          只换内部内容（树／Skill 卡／空状态／搜索结果）；零散工具在
+          画板下方（写内容与文档有工作流时本体卡网格同理） ── */}
+      <section className="wf-canvas-block atlas-canvas" aria-label="画板">
+        <div className="wf-canvas-head">{canvas.head}</div>
+        <div className="wf-canvas-scroll atlas-canvas-body">{canvas.body}</div>
+      </section>
+      {zone === "general" ? (
+        <>
+          {tab === "E" && catWfs.length > 0 && q === "" ? renderWritingGrid(tab) : null}
+          {tab !== "E" && q === "" ? renderLooseGeneral(tab) : null}
+        </>
+      ) : (
+        <>{q === "" ? renderLooseExclusive(exclGroup) : null}</>
+      )}
     </section>
   );
 }
@@ -3167,27 +3811,15 @@ function PumpManager({
     },
     onError: (e) => setSrcError(e instanceof Error ? e.message : "添加失败，请重试。"),
   });
+  // 标题行已按用户口径整行删除：面板未打开时整块不渲染（不留空白条），
+  // 打开入口只剩图标题行的「管理」钮；展开后在面板末尾收起。
+  if (!open) return null;
   return (
     <section
       aria-label="资源调度图管理"
       className="deck-panel mb-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3"
     >
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <h3 className="text-sm font-semibold text-[var(--text)]">资源调度图管理</h3>
-        <span className="text-xs text-[var(--dim)]">
-          服务器 {servers.length} 台 · 水源 {sources.length + 1} 家（含自有通道）
-        </span>
-        <button
-          type="button"
-          aria-expanded={open}
-          onClick={() => onOpenChange(!open)}
-          className="ml-auto min-h-8 rounded-full px-3 text-xs font-semibold text-[var(--text)] ring-1 ring-[var(--border)]"
-        >
-          {open ? "收起" : "管理"}
-        </button>
-      </div>
-      {open ? (
-        <div className="mt-2">
+        <div>
           <h4 className="mt-1 text-xs font-semibold text-[var(--dim)]">服务器排（上面一排）</h4>
           <ul className="divide-y divide-[var(--border)]">
             {servers.map((s) => (
@@ -3427,8 +4059,17 @@ function PumpManager({
           <p className="mt-3 text-xs leading-5 text-[var(--dim)]">
             两排的左右顺序就是优先顺序：在图上直接拖动节点调换，松手即存。服务器与水源的增删改都只写你自己的数据层。
           </p>
+          <div className="mt-3 flex justify-end">
+            <button
+              type="button"
+              aria-expanded={open}
+              onClick={() => onOpenChange(false)}
+              className="min-h-8 rounded-full px-3 text-xs font-semibold text-[var(--text)] ring-1 ring-[var(--border)]"
+            >
+              收起
+            </button>
+          </div>
         </div>
-      ) : null}
     </section>
   );
 }
@@ -3803,7 +4444,7 @@ function SettingsDrawer({
             {notice}
           </p>
         ) : null}
-        <p className="mt-6 text-xs text-[var(--dim)]">战利品甲板 v62</p>
+        <p className="mt-6 text-xs text-[var(--dim)]">战利品甲板 v67</p>
       </aside>
     </>
   );
@@ -3878,7 +4519,6 @@ export function App() {
   // 隐藏只影响呈现与计数（规格 §7「只藏不阉」）：台账行不动，页面与
   // 全部计数都走 visible；设置抽屉的恢复名单走 list 全量
   const visible = list.filter((p) => !p.hidden);
-  const litCount = visible.filter(isLit).length;
   const [settingsOpen, setSettingsOpen] = useState(false);
   // 资源板块「加一张」表单的展开板块（一次只开一个）
   const [addOpenFor, setAddOpenFor] = useState<string | null>(null);
@@ -4026,18 +4666,9 @@ export function App() {
                 {firstFeaturedCatKey ? (
                   <p className="mb-3 text-xs text-[var(--dim)]">⭐＝量级最大、最值得先领的几家</p>
                 ) : null}
-                {/* ── 战令轨道（bigbullui BattlePassTrack，MIT；tier/xp 喂
-                    点亮数）：紧贴免费算力 正上方（点亮条 → 免费算力 →
-                    免费Token），内容/计数/样式不动，只改落点 ── */}
-                <div className="mb-6 flex flex-wrap items-start gap-3">
-                  <BattlePassTrack
-                    tier={litCount}
-                    total={visible.length}
-                    xp={litCount}
-                    xpMax={visible.length}
-                    className="deck-panel min-w-0 flex-1 basis-72"
-                  />
-                </div>
+                {/* ── Lv 点亮进度行（战令轨道）已按用户口径整行删除：
+                    只删呈现行，点亮计数与台账数据不动，卡上的「已点亮」
+                    标记照旧 ── */}
                 {[
                   ...CATEGORIES.filter((c) => c.key !== "efficiency"),
                   ...CATEGORIES.filter((c) => c.key === "efficiency"),
@@ -4153,7 +4784,7 @@ export function App() {
 
             {/* ── 甲板主题署名行（开源资产逐项署名） ── */}
             <footer className="mt-8 border-t border-[var(--border)] pt-3 text-center text-xs leading-5 text-[var(--dim)]">
-              <span>战利品甲板 v62</span>
+              <span>战利品甲板 v67</span>
               {" · "}
               <span className="deck-trade">Fresh deck skin</span>
               ：图标来自 game-icons.net（Delapouite、Lorc

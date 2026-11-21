@@ -37,3 +37,4 @@ Thumbs.db
 # Bun cache
 .bun-cache/
 *.tsbuildinfo
+bun.lock
